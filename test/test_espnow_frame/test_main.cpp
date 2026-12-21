@@ -1334,6 +1334,117 @@ static void test_config_write_encode_buffer_too_small(void) {
 }
 
 // ---------------------------------------------------------------------------
+// LIGHT_GAIN (DMX gain bridge)
+// ---------------------------------------------------------------------------
+
+static void test_light_gain_round_trip(void) {
+    uint8_t buf[32] = {};
+    LightGainPayload p = {};
+    p.target_class = 0x02;          // LedStrip
+    p.target_group = 0x01A3;        // specific group
+    p.gain         = 192;           // 150 % overdrive
+
+    const Header hdr = make_header(/*source_id=*/0x8000);
+    const size_t n = encode_light_gain(buf, sizeof(buf), hdr, p);
+    TEST_ASSERT_EQUAL_size_t(kHeaderSize + kLightGainPayloadLen, n);
+
+    // Explicit on-wire check: target_class then LE target_group then gain.
+    TEST_ASSERT_EQUAL_UINT8(0x02, buf[kHeaderSize + 0]);
+    TEST_ASSERT_EQUAL_UINT8(0xA3, buf[kHeaderSize + 1]);
+    TEST_ASSERT_EQUAL_UINT8(0x01, buf[kHeaderSize + 2]);
+    TEST_ASSERT_EQUAL_UINT8(192,  buf[kHeaderSize + 3]);
+
+    Header hdr_out = {};
+    TEST_ASSERT_EQUAL(DecodeResult::Ok, decode_header(buf, n, hdr_out));
+    TEST_ASSERT_EQUAL(MessageType::LightGain, hdr_out.message_type);
+
+    LightGainPayload out = {};
+    TEST_ASSERT_EQUAL(DecodeResult::Ok,
+        decode_light_gain(hdr_out, buf + kHeaderSize, hdr_out.payload_len, out));
+    TEST_ASSERT_EQUAL_UINT8(p.target_class, out.target_class);
+    TEST_ASSERT_EQUAL_UINT16(p.target_group, out.target_group);
+    TEST_ASSERT_EQUAL_UINT8(p.gain, out.gain);
+}
+
+static void test_light_gain_blackout_broadcast(void) {
+    // Fleet blackout = broadcast target (class=0, group=0) with gain=0.
+    uint8_t buf[32] = {};
+    LightGainPayload p = {};
+    p.target_class = 0;
+    p.target_group = 0;
+    p.gain         = kLightGainBlackout;
+
+    const Header hdr = make_header();
+    const size_t n = encode_light_gain(buf, sizeof(buf), hdr, p);
+    TEST_ASSERT_EQUAL_size_t(kHeaderSize + kLightGainPayloadLen, n);
+
+    Header hdr_out = {};
+    TEST_ASSERT_EQUAL(DecodeResult::Ok, decode_header(buf, n, hdr_out));
+    LightGainPayload out = {};
+    TEST_ASSERT_EQUAL(DecodeResult::Ok,
+        decode_light_gain(hdr_out, buf + kHeaderSize, hdr_out.payload_len, out));
+    TEST_ASSERT_EQUAL_UINT8(0, out.gain);
+    TEST_ASSERT_EQUAL_UINT8(0, out.target_class);
+    TEST_ASSERT_EQUAL_UINT16(0, out.target_group);
+}
+
+static void test_light_gain_unity_and_full_overdrive(void) {
+    // gain 128 = 100 %; gain 255 = ~199 %.
+    uint8_t buf[32] = {};
+    const Header hdr = make_header();
+
+    LightGainPayload unity = { 0x01, 0x0002, kLightGainUnity };
+    TEST_ASSERT_EQUAL_size_t(kHeaderSize + kLightGainPayloadLen,
+        encode_light_gain(buf, sizeof(buf), hdr, unity));
+    TEST_ASSERT_EQUAL_UINT8(128, buf[kHeaderSize + 3]);
+
+    LightGainPayload maxp = { 0x01, 0x0002, 255 };
+    TEST_ASSERT_EQUAL_size_t(kHeaderSize + kLightGainPayloadLen,
+        encode_light_gain(buf, sizeof(buf), hdr, maxp));
+    TEST_ASSERT_EQUAL_UINT8(255, buf[kHeaderSize + 3]);
+}
+
+static void test_light_gain_encode_buffer_too_small(void) {
+    uint8_t buf[4] = {};   // smaller than header
+    const Header hdr = make_header();
+    LightGainPayload p = {};
+    TEST_ASSERT_EQUAL_size_t(0, encode_light_gain(buf, sizeof(buf), hdr, p));
+}
+
+static void test_light_gain_rejects_wrong_payload_len(void) {
+    // Hand-craft a frame that claims LIGHT_GAIN but has a 3-byte payload.
+    uint8_t buf[32] = {};
+    const Header hdr = make_header();
+    // Encode legitimate first, then corrupt the payload_len byte.
+    LightGainPayload p = { 0x01, 0x0003, 128 };
+    const size_t n = encode_light_gain(buf, sizeof(buf), hdr, p);
+    TEST_ASSERT_GREATER_THAN(0u, n);
+    // Header layout: ... message_type(1), payload_len(1) at kHeaderSize-1.
+    buf[kHeaderSize - 1] = 3;   // claim 3 instead of 4
+
+    Header hdr_out = {};
+    // decode_header validates against buf_len; adjust buf_len to match the lie.
+    TEST_ASSERT_EQUAL(DecodeResult::Ok, decode_header(buf, kHeaderSize + 3, hdr_out));
+    LightGainPayload out = {};
+    TEST_ASSERT_EQUAL(DecodeResult::PayloadLenMismatch,
+        decode_light_gain(hdr_out, buf + kHeaderSize, 3, out));
+}
+
+static void test_light_gain_rejects_wrong_message_type(void) {
+    // A LightPulse-shaped header should not decode as LightGain.
+    uint8_t buf[64] = {};
+    LightPulsePayload lp = {};
+    const Header hdr = make_header();
+    const size_t n = encode_light_pulse(buf, sizeof(buf), hdr, lp);
+    TEST_ASSERT_GREATER_THAN(0u, n);
+    Header hdr_out = {};
+    TEST_ASSERT_EQUAL(DecodeResult::Ok, decode_header(buf, n, hdr_out));
+    LightGainPayload out = {};
+    TEST_ASSERT_EQUAL(DecodeResult::InvalidMessageType,
+        decode_light_gain(hdr_out, buf + kHeaderSize, hdr_out.payload_len, out));
+}
+
+// ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 
@@ -1392,5 +1503,12 @@ int main(int, char**) {
     RUN_TEST(test_config_write_rejects_oversize_bag_claim);
     RUN_TEST(test_config_ack_round_trip);
     RUN_TEST(test_config_write_encode_buffer_too_small);
+    // DMX gain bridge
+    RUN_TEST(test_light_gain_round_trip);
+    RUN_TEST(test_light_gain_blackout_broadcast);
+    RUN_TEST(test_light_gain_unity_and_full_overdrive);
+    RUN_TEST(test_light_gain_encode_buffer_too_small);
+    RUN_TEST(test_light_gain_rejects_wrong_payload_len);
+    RUN_TEST(test_light_gain_rejects_wrong_message_type);
     return UNITY_END();
 }

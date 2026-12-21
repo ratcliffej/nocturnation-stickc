@@ -134,6 +134,13 @@ enum class MessageType : uint8_t {
     UidAnnounce    = 0x0E,
     ConfigWrite    = 0x0F,
     ConfigAck      = 0x10,
+    // DMX gain bridge: per-group live intensity multiplier applied to
+    // the Lume's last-received Mode 0/1/2 wash baseline. 0 = black,
+    // 128 = 100 % (baseline exact), 255 ≈ 199 % overdrive. Overdrive
+    // honoured only on USB-powered Lumes; battery-powered Lumes clamp
+    // the effective gain at 128. Forward-compatible on v0x04: v0x04
+    // Lumes without LightGain support silently ignore the frame.
+    LightGain      = 0x11,
     Extension      = 0xFF,
 };
 
@@ -181,6 +188,12 @@ constexpr hal::Capability message_type_required_capability(MessageType t) {
         case MessageType::UidAnnounce:
         case MessageType::ConfigWrite:
         case MessageType::ConfigAck:
+        // LightGain targets any wash-rendering surface. Like LightWash
+        // it returns kNoSpecificCapability; binding-level filtering
+        // decides whether a surface (addressable strip, LCD) applies
+        // it. A PixMob Lume with no persistent wash state drops it in
+        // the renderer (nothing to multiply).
+        case MessageType::LightGain:
         case MessageType::Extension:
         default:
             return kNoSpecificCapability;
@@ -529,6 +542,32 @@ struct ConfigAckPayload {
     uint8_t  applied_keys;                           // count of property-bag entries successfully applied (debug aid)
 };
 
+// LIGHT_GAIN payload (fixed 4 bytes). Per-group live multiplier applied
+// to each Lume's last-received wash baseline in render_frame:
+//
+//   out_pixel = clamp(baseline_pixel * gain / kLightGainUnity, 0, 255)
+//
+// gain = 0 forces the group black regardless of baseline.
+// gain = kLightGainUnity (128) renders the baseline exactly.
+// gain > kLightGainUnity is overdrive: honoured on USB-powered Lumes,
+// clamped to kLightGainUnity on battery-powered ones so the fleet
+// brightness cap still binds them.
+//
+// A grand-master broadcast is modelled as target_class = 0,
+// target_group = 0, gain = <grand master value>. Individual-group
+// gains land on their own target_group and multiply after any
+// broadcast gain (bridge-side: pre-multiply and emit the effective
+// value per group so Lumes stay stateless re. hierarchy).
+constexpr uint8_t  kLightGainPayloadLen = 4;   // target_class(1) + target_group(2) + gain(1)
+constexpr uint8_t  kLightGainUnity      = 128; // gain = 128 means "render baseline exact"
+constexpr uint8_t  kLightGainBlackout   = 0;   // gain = 0 forces black
+
+struct LightGainPayload {
+    uint8_t  target_class;         // 0 = all classes; see hal::DeviceClass enum
+    uint16_t target_group;         // 0 = all groups (grand master); 1-65534 specific (LE on wire)
+    uint8_t  gain;                 // 0..255; 128 = 100 %; see constants above
+};
+
 // =============================================================================
 // Result codes
 // =============================================================================
@@ -592,6 +631,10 @@ size_t encode_config_write    (uint8_t* buf, size_t buf_len, const Header& hdr,
                                const ConfigWritePayload& p);
 size_t encode_config_ack      (uint8_t* buf, size_t buf_len, const Header& hdr,
                                const ConfigAckPayload& p);
+
+// DMX gain bridge encoder.
+size_t encode_light_gain      (uint8_t* buf, size_t buf_len, const Header& hdr,
+                               const LightGainPayload& p);
 
 // =============================================================================
 // Decoders
@@ -660,6 +703,11 @@ DecodeResult decode_config_write    (const Header& hdr,
 DecodeResult decode_config_ack      (const Header& hdr,
                                      const uint8_t* payload, size_t payload_len,
                                      ConfigAckPayload& out);
+
+// DMX gain bridge decoder.
+DecodeResult decode_light_gain      (const Header& hdr,
+                                     const uint8_t* payload, size_t payload_len,
+                                     LightGainPayload& out);
 
 }  // namespace espnow
 }  // namespace transport
