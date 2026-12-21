@@ -140,6 +140,14 @@ void LedStripDriver::set_group_size(uint16_t n) {
     group_size_ = n;
 }
 
+void LedStripDriver::set_gain(uint8_t gain) {
+    // No clamp here - the overdrive-allowed gate at render time decides
+    // whether gain > 128 is honoured or clamped. Storing the raw value
+    // means a later set_overdrive_allowed(true) flips an already-in-
+    // flight overdrive setting live, with no re-send from the Director.
+    gain_ = gain;
+}
+
 void LedStripDriver::set_pixel_count(size_t n) {
     auto* strip = active_strip();
     if (!strip) return;
@@ -480,7 +488,14 @@ void LedStripDriver::render_frame() {
     const uint32_t pulse_total = pulse_a + pulse_s + pulse_rt;
 
     const size_t walk    = (pcount < kMaxPixels) ? pcount : kMaxPixels;
-    const float  bri_mul = static_cast<float>(brightness_pct_) / 100.0f;
+    // Compose device brightness with the DMX gain. gain == 0 → black
+    // (scale_channel's early-return covers it). Overdrive (gain > 128)
+    // honoured only when the USB-detect gate has set overdrive_allowed_;
+    // otherwise clamp at unity to keep battery Lumes inside their cap.
+    const uint8_t effective_gain =
+        (overdrive_allowed_ || gain_ <= 128) ? gain_ : static_cast<uint8_t>(128);
+    const float  bri_mul = (static_cast<float>(brightness_pct_) / 100.0f)
+                         * (static_cast<float>(effective_gain) / 128.0f);
     for (size_t i = 0; i < walk; ++i) {
         uint8_t r = base_r, g = base_g, b = base_b;
         // Acquire-load pairs with the release-store in send(): any non-

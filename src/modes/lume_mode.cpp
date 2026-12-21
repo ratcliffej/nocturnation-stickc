@@ -614,6 +614,32 @@ void LumeMode::fan_out_light_wash_pulse(const transport::espnow::LightWashPulseP
     }
 }
 
+// DMX gain bridge fan-out. Applies the per-group gain to the LedStrip
+// driver directly (no binding indirection - gain is strictly an
+// addressable-strip concern; PixMob has no persistent wash state to
+// scale, and Display bindings ignore wash entirely). Target filter
+// mirrors the wash family: broadcast target_class / target_group match
+// everything, otherwise the Lume's lume_group_ (and binding class on
+// relays) must match.
+void LumeMode::fan_out_light_gain(const transport::espnow::LightGainPayload& p) {
+    auto* drv = dal::led_strip_driver_instance();
+    if (!drv) return;   // host has no addressable-LED surface
+
+    // Target_class filter: only addressable-LED targets. target_class
+    // == 0 is broadcast and always applies to a strip driver.
+    if (p.target_class != 0 &&
+        p.target_class != static_cast<uint8_t>(hal::DeviceClass::MultiLedScreen) &&
+        p.target_class != static_cast<uint8_t>(hal::DeviceClass::Light)) {
+        return;
+    }
+
+    // Target_group filter: 0 = all groups (grand master or blackout);
+    // anything else must match the Lume's configured group.
+    if (p.target_group != 0 && p.target_group != lume_group_) return;
+
+    drv->set_gain(p.gain);
+}
+
 // Local-only fallback wash: synthesise a LIGHT_WASH so every wash-capable
 // binding picks it up exactly as if the Director had emitted it. Never
 // broadcast onto the radio. target_class = target_group = 0 so the group
@@ -940,6 +966,14 @@ void LumeMode::on_recv(const hal::ESPNowMessage& m) {
         if (decode_light_wash_pulse(hdr, m.data + kHeaderSize,
                                     m.len - kHeaderSize, p) == DecodeResult::Ok) {
             fan_out_light_wash_pulse(p);
+        }
+    }
+    if (hdr.message_type == MessageType::LightGain
+        && m.len == kHeaderSize + kLightGainPayloadLen) {
+        LightGainPayload p{};
+        if (decode_light_gain(hdr, m.data + kHeaderSize,
+                              m.len - kHeaderSize, p) == DecodeResult::Ok) {
+            fan_out_light_gain(p);
         }
     }
 
