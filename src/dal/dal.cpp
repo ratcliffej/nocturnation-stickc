@@ -646,6 +646,26 @@ bool DAL::render_wash_pulse(const char* t, const RgbPulseEvent& ev) {
     return ok;
 }
 
+bool DAL::render_gain(const char* t, uint8_t gain) {
+    uint8_t cls = 0, grp = 0;
+    if (!parse_target_class_group(t, cls, grp)) return false;
+    auto* drv = esp_now_broadcast_driver_instance();
+    if (!drv || !drv->enabled()) return false;
+    const bool ok = drv->send_gain(cls, grp, gain);
+    if (ok) drv->increment_send_count();
+    // Director-local strip loopback: scale the Director's own strip
+    // the same way its Lume peers do so the AtomS3R dashboard and any
+    // Director-attached strip respond in lockstep. PixMob IR has no
+    // persistent wash to scale, so no loopback there.
+    if (cls == 0 || cls == 1) {
+        auto* strip = led_strip_driver_instance();
+        if (strip && strip->enabled()) {
+            strip->set_gain(gain);
+        }
+    }
+    return ok;
+}
+
 void DAL::refresh_active_washes(uint32_t now_ms) {
     // Capability gate: if no binding can act on a wash, skip the work.
     // Cheap to recompute each call - the registry is small (<= 16 slots).

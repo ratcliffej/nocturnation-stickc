@@ -1,18 +1,10 @@
-// Host tests for DmxChannelMapper (Epic 7 B7 per-group + extended-
-// parameter layout).
+// Host tests for DmxChannelMapper (Epic DMX gain bridge B6).
 //
-// Coverage:
-//   - 23-channel per-block layout (master / strobe / pulse + envelope /
-//     wash + extended params)
-//   - target_group baked into the mapper's "00:XX" target string
-//   - Per-instance state isolation (Group 1 doesn't leak to Group 2)
-//   - Rising-edge pulse trigger + arming
-//   - Wash change detection (anchors + every extended param)
-//   - Wash debounce
-//   - Strobe cadence (preserved from v1)
-//   - Master scaling on pulse RGB + wash intensity
-//   - Short-buffer defence
-//   - Enum quantization (Time + Chance with inversion)
+// Layout: 45 channels per block.
+//   0-35  12 × per-LED RGB → Mode 1 LIGHT_WASH per changed LED
+//   36-38 Group master RGB → Mode 0 LIGHT_WASH override
+//   39    Group master gain → LIGHT_GAIN frame
+//   40-41 Pattern mask (12-bit) / 42-44 pattern RGB → Mode 2 LIGHT_WASH
 
 #include <cstdint>
 #include <cstring>
@@ -20,739 +12,331 @@
 #include <unity.h>
 
 #include "dal/drivers/dmx_channel_mapper.h"
-#include "pulse/envelope.h"
+#include "transport/espnow/frame.h"   // kLightGainUnity
 
 using nocturnation::dal::DmxChannelMapper;
 using nocturnation::dal::LightWashEvent;
-using nocturnation::dal::RgbPulseEvent;
-namespace pulse = nocturnation::pulse;
 
 void setUp(void) {}
 void tearDown(void) {}
 
-// ---------------------------------------------------------------------------
-// Test fixtures
-// ---------------------------------------------------------------------------
-
 namespace {
 
-struct RecordedPulse {
-    const char*   target;
-    RgbPulseEvent ev;
-};
 struct RecordedWash {
-    const char*    target;
+    std::string    target;
     LightWashEvent ev;
+};
+struct RecordedGain {
+    std::string target;
+    uint8_t     gain;
 };
 
 class RecordingSink : public DmxChannelMapper::Sink {
 public:
-    std::vector<RecordedPulse> pulses;
-    std::vector<RecordedWash>  washes;
+    std::vector<RecordedWash> washes;
+    std::vector<RecordedGain> gains;
 
-    void on_pulse(const char* target, const RgbPulseEvent& ev) override {
-        pulses.push_back({target, ev});
-    }
     void on_wash(const char* target, const LightWashEvent& ev) override {
         washes.push_back({target, ev});
     }
-
-    void clear() { pulses.clear(); washes.clear(); }
+    void on_gain(const char* target, uint8_t gain) override {
+        gains.push_back({target, gain});
+    }
+    void clear() { washes.clear(); gains.clear(); }
 };
 
-// 23-channel block buffer with everything zeroed plus selective overrides.
-// Less ceremony in each test than declaring 23 named bytes.
-struct BlockBuf {
-    uint8_t b[DmxChannelMapper::kActiveChannelsPerBlock] = {0};
-    BlockBuf& set(uint8_t idx, uint8_t value) { b[idx] = value; return *this; }
-    const uint8_t* data() const { return b; }
-};
+static constexpr uint16_t kBlockSize = DmxChannelMapper::kActiveChannelsPerBlock;
 
-constexpr uint16_t kBlockChannels = DmxChannelMapper::kActiveChannelsPerBlock;
+std::vector<uint8_t> blank_block() {
+    return std::vector<uint8_t>(kBlockSize, 0);
+}
+
+// Count how many washes in `recorded` match a specific led_mode.
+size_t count_mode(const std::vector<RecordedWash>& ws, uint8_t mode) {
+    size_t n = 0;
+    for (const auto& w : ws) {
+        if (w.ev.led_mode == mode) ++n;
+    }
+    return n;
+}
 
 }  // namespace
 
 // ---------------------------------------------------------------------------
-// target_group -> target string format
+// Target string
 // ---------------------------------------------------------------------------
 
-static void test_target_string_broadcast(void) {
-    DmxChannelMapper m(0);
-    TEST_ASSERT_EQUAL_STRING("00:00", m.target());
-    TEST_ASSERT_EQUAL_UINT8(0, m.target_group());
-}
-
-static void test_target_string_groups(void) {
-    DmxChannelMapper m1(1);
-    DmxChannelMapper m9(9);
-    DmxChannelMapper m15(15);
-    TEST_ASSERT_EQUAL_STRING("00:01", m1.target());
-    TEST_ASSERT_EQUAL_STRING("00:09", m9.target());
-    TEST_ASSERT_EQUAL_STRING("00:0F", m15.target());
+static void test_target_string_format(void) {
+    DmxChannelMapper m(5);
+    TEST_ASSERT_EQUAL_STRING("00:05", m.target());
+    TEST_ASSERT_EQUAL_UINT8(5, m.target_group());
 }
 
 // ---------------------------------------------------------------------------
-// First call seeds wash; unchanged channels do not re-emit
+// Per-LED baseline (mode 1 LIGHT_WASH)
 // ---------------------------------------------------------------------------
 
-static void test_first_call_emits_initial_wash(void) {
+static void test_first_pass_emits_one_wash_per_led(void) {
+    // Seeding emits a mode-1 wash for every LED (12 of them) with the
+    // current colour, even if that colour is (0,0,0).
     DmxChannelMapper m(1);
     RecordingSink sink;
+    auto block = blank_block();
+    m.process(block.data(), kBlockSize, /*now_ms=*/0, sink);
 
-    BlockBuf ch;
-    m.process(ch.data(), kBlockChannels, 0, sink);
-
-    TEST_ASSERT_EQUAL_size_t(1, sink.washes.size());
-    TEST_ASSERT_EQUAL_STRING("00:01", sink.washes[0].target);
-    TEST_ASSERT_EQUAL_UINT8(0,  sink.washes[0].ev.r1);
-    TEST_ASSERT_EQUAL_UINT8(0,  sink.washes[0].ev.intensity);
-    TEST_ASSERT_EQUAL_UINT16(0, sink.washes[0].ev.cycle_ms);
-    TEST_ASSERT_EQUAL_UINT8(0,  sink.washes[0].ev.pulse_response);
+    TEST_ASSERT_EQUAL_UINT32(12, count_mode(sink.washes, 1));
+    // No master override seeded (all 0 → path is per-LED).
+    TEST_ASSERT_EQUAL_UINT32(0, count_mode(sink.washes, 0));
+    // Each mode-1 wash addresses a distinct LED index.
+    bool seen[12] = {};
+    for (const auto& w : sink.washes) {
+        if (w.ev.led_mode == 1) {
+            TEST_ASSERT_TRUE(w.ev.led_modifier2 < 12);
+            seen[w.ev.led_modifier2] = true;
+        }
+    }
+    for (int i = 0; i < 12; ++i) TEST_ASSERT_TRUE(seen[i]);
 }
 
-static void test_unchanged_channels_no_reemit(void) {
-    DmxChannelMapper m(0);
+static void test_single_led_change_emits_only_that_led(void) {
+    DmxChannelMapper m(1);
     RecordingSink sink;
-
-    BlockBuf ch;
-    ch.set(DmxChannelMapper::kMasterIntensity, 200)
-      .set(DmxChannelMapper::kWashAR, 255);
-
-    m.process(ch.data(), kBlockChannels, 0, sink);
-    TEST_ASSERT_EQUAL_size_t(1, sink.washes.size());
-
-    m.process(ch.data(), kBlockChannels, 1000, sink);
-    TEST_ASSERT_EQUAL_size_t(1, sink.washes.size());  // no new wash
-}
-
-// ---------------------------------------------------------------------------
-// Anchor + extended-param changes re-emit
-// ---------------------------------------------------------------------------
-
-static void test_anchor_change_reemits_wash(void) {
-    DmxChannelMapper m(0);
-    RecordingSink sink;
-
-    BlockBuf ch;
-    m.process(ch.data(), kBlockChannels, 0, sink);    // initial
+    auto block = blank_block();
+    m.process(block.data(), kBlockSize, 0, sink);
     sink.clear();
 
-    ch.set(DmxChannelMapper::kWashAR, 255);
-    m.process(ch.data(), kBlockChannels, 200, sink);  // past debounce
+    // Change LED 7 (offset 18/19/20 = kLed7R/G/B) to red.
+    block[DmxChannelMapper::kLed7R] = 200;
+    m.process(block.data(), kBlockSize, 200, sink);
 
-    TEST_ASSERT_EQUAL_size_t(1, sink.washes.size());
-    TEST_ASSERT_EQUAL_UINT8(255, sink.washes[0].ev.r1);
+    TEST_ASSERT_EQUAL_UINT32(1, count_mode(sink.washes, 1));
+    TEST_ASSERT_EQUAL_UINT8(6, sink.washes[0].ev.led_modifier2);  // 0-indexed LED 7
+    TEST_ASSERT_EQUAL_UINT8(200, sink.washes[0].ev.r1);
+    TEST_ASSERT_EQUAL_UINT8(0,   sink.washes[0].ev.g1);
+    TEST_ASSERT_EQUAL_UINT8(255, sink.washes[0].ev.intensity);
 }
 
-static void test_cycle_change_reemits_wash(void) {
-    DmxChannelMapper m(0);
-    RecordingSink sink;
+// ---------------------------------------------------------------------------
+// Group master override (mode 0 LIGHT_WASH)
+// ---------------------------------------------------------------------------
 
-    BlockBuf ch;
-    m.process(ch.data(), kBlockChannels, 0, sink);
+static void test_master_override_emits_mode_0_wash(void) {
+    DmxChannelMapper m(2);
+    RecordingSink sink;
+    auto block = blank_block();
+    block[DmxChannelMapper::kMasterR] = 100;
+    block[DmxChannelMapper::kMasterG] = 50;
+    block[DmxChannelMapper::kMasterB] = 25;
+    m.process(block.data(), kBlockSize, 0, sink);
+
+    // Master wins - no per-LED emissions, one mode-0 wash.
+    TEST_ASSERT_EQUAL_UINT32(1, count_mode(sink.washes, 0));
+    TEST_ASSERT_EQUAL_UINT32(0, count_mode(sink.washes, 1));
+    const auto& w = sink.washes[0];
+    TEST_ASSERT_EQUAL_STRING("00:02", w.target.c_str());
+    TEST_ASSERT_EQUAL_UINT8(100, w.ev.r1);
+    TEST_ASSERT_EQUAL_UINT8(50,  w.ev.g1);
+    TEST_ASSERT_EQUAL_UINT8(25,  w.ev.b1);
+}
+
+static void test_master_off_falls_back_to_per_led(void) {
+    DmxChannelMapper m(1);
+    RecordingSink sink;
+    auto block = blank_block();
+    // Enter master mode.
+    block[DmxChannelMapper::kMasterR] = 100;
+    m.process(block.data(), kBlockSize, 0, sink);
     sink.clear();
 
-    ch.set(DmxChannelMapper::kWashCycle, 100);  // 100 * 100ms = 10000ms
-    m.process(ch.data(), kBlockChannels, 200, sink);
-
-    TEST_ASSERT_EQUAL_size_t(1, sink.washes.size());
-    TEST_ASSERT_EQUAL_UINT16(10000, sink.washes[0].ev.cycle_ms);
+    // Clear master; per-LED path takes over, re-emits all 12.
+    block[DmxChannelMapper::kMasterR] = 0;
+    m.process(block.data(), kBlockSize, 200, sink);
+    TEST_ASSERT_EQUAL_UINT32(12, count_mode(sink.washes, 1));
+    TEST_ASSERT_EQUAL_UINT32(0,  count_mode(sink.washes, 0));
 }
 
-static void test_intensity_change_reemits_wash(void) {
-    DmxChannelMapper m(0);
-    RecordingSink sink;
+// ---------------------------------------------------------------------------
+// Gain (LIGHT_GAIN)
+// ---------------------------------------------------------------------------
 
-    BlockBuf ch;
-    ch.set(DmxChannelMapper::kMasterIntensity, 255);  // pass-through
-    m.process(ch.data(), kBlockChannels, 0, sink);
+static void test_gain_seeded_on_first_pass(void) {
+    DmxChannelMapper m(3);
+    RecordingSink sink;
+    auto block = blank_block();
+    block[DmxChannelMapper::kMasterGain] = 128;
+    m.process(block.data(), kBlockSize, 0, sink);
+    TEST_ASSERT_EQUAL_UINT32(1, sink.gains.size());
+    TEST_ASSERT_EQUAL_STRING("00:03", sink.gains[0].target.c_str());
+    TEST_ASSERT_EQUAL_UINT8(128, sink.gains[0].gain);
+}
+
+static void test_gain_change_emits_new_frame(void) {
+    DmxChannelMapper m(1);
+    RecordingSink sink;
+    auto block = blank_block();
+    block[DmxChannelMapper::kMasterGain] = 128;
+    m.process(block.data(), kBlockSize, 0, sink);
     sink.clear();
 
-    ch.set(DmxChannelMapper::kWashIntensity, 200);
-    m.process(ch.data(), kBlockChannels, 200, sink);
-
-    TEST_ASSERT_EQUAL_size_t(1, sink.washes.size());
-    TEST_ASSERT_EQUAL_UINT8(200, sink.washes[0].ev.intensity);
+    block[DmxChannelMapper::kMasterGain] = 200;   // overdrive
+    m.process(block.data(), kBlockSize, 200, sink);
+    TEST_ASSERT_EQUAL_UINT32(1, sink.gains.size());
+    TEST_ASSERT_EQUAL_UINT8(200, sink.gains[0].gain);
 }
 
-static void test_ttl_16bit_le_packing(void) {
-    DmxChannelMapper m(0);
+static void test_gain_unchanged_does_not_reemit(void) {
+    DmxChannelMapper m(1);
     RecordingSink sink;
-
-    BlockBuf ch;
-    m.process(ch.data(), kBlockChannels, 0, sink);
+    auto block = blank_block();
+    block[DmxChannelMapper::kMasterGain] = 128;
+    m.process(block.data(), kBlockSize, 0, sink);
     sink.clear();
 
-    ch.set(DmxChannelMapper::kWashTtlLo, 0x10)
-      .set(DmxChannelMapper::kWashTtlHi, 0x27);  // 0x2710 = 10000 seconds
-    m.process(ch.data(), kBlockChannels, 200, sink);
-
-    TEST_ASSERT_EQUAL_size_t(1, sink.washes.size());
-    TEST_ASSERT_EQUAL_UINT16(10000, sink.washes[0].ev.ttl_seconds);
+    m.process(block.data(), kBlockSize, 200, sink);
+    TEST_ASSERT_EQUAL_UINT32(0, sink.gains.size());
 }
 
-static void test_pulse_response_threshold(void) {
-    DmxChannelMapper m(0);
+// ---------------------------------------------------------------------------
+// Pattern overlay (mode 2 LIGHT_WASH)
+// ---------------------------------------------------------------------------
+
+static void test_pattern_mask_non_zero_emits_mode_2_wash(void) {
+    DmxChannelMapper m(1);
     RecordingSink sink;
+    auto block = blank_block();
+    // Mask 0x0A5 = 0b000010100101 → light LEDs at positions 0, 2, 5, 7.
+    block[DmxChannelMapper::kPatternMaskLo] = 0xA5;
+    block[DmxChannelMapper::kPatternMaskHi] = 0x00;
+    block[DmxChannelMapper::kPatternR]      = 255;
+    block[DmxChannelMapper::kPatternG]      = 128;
+    block[DmxChannelMapper::kPatternB]      = 0;
+    m.process(block.data(), kBlockSize, 0, sink);
 
-    BlockBuf ch;
-    ch.set(DmxChannelMapper::kWashPulseResponse, 200);  // >=128 -> 1
-    m.process(ch.data(), kBlockChannels, 0, sink);
-    TEST_ASSERT_EQUAL_UINT8(1, sink.washes[0].ev.pulse_response);
-
-    sink.clear();
-    ch.set(DmxChannelMapper::kWashPulseResponse, 100);  // <128 -> 0
-    m.process(ch.data(), kBlockChannels, 200, sink);
-    TEST_ASSERT_EQUAL_UINT8(0, sink.washes[0].ev.pulse_response);
-}
-
-static void test_wash_attack_release_pass_through(void) {
-    DmxChannelMapper m(0);
-    RecordingSink sink;
-
-    BlockBuf ch;
-    ch.set(DmxChannelMapper::kWashAttack, 25)   // 2.5 s
-      .set(DmxChannelMapper::kWashRelease, 50); // 5.0 s
-    m.process(ch.data(), kBlockChannels, 0, sink);
-
-    TEST_ASSERT_EQUAL_size_t(1, sink.washes.size());
-    TEST_ASSERT_EQUAL_UINT8(25, sink.washes[0].ev.attack);
-    TEST_ASSERT_EQUAL_UINT8(50, sink.washes[0].ev.release);
-}
-
-static void test_wash_reemit_debounced(void) {
-    DmxChannelMapper m(0);
-    RecordingSink sink;
-
-    BlockBuf ch;
-    m.process(ch.data(), kBlockChannels, 0, sink);
-    sink.clear();
-
-    ch.set(DmxChannelMapper::kWashAR, 10);
-    m.process(ch.data(), kBlockChannels, 10, sink);   // within 50ms
-    TEST_ASSERT_EQUAL_size_t(0, sink.washes.size());  // debounced
-
-    m.process(ch.data(), kBlockChannels, 30, sink);   // still within
-    TEST_ASSERT_EQUAL_size_t(0, sink.washes.size());
-
-    m.process(ch.data(), kBlockChannels, 200, sink);  // past
-    TEST_ASSERT_EQUAL_size_t(1, sink.washes.size());
-}
-
-// ---------------------------------------------------------------------------
-// Pulse: rising-edge trigger + arming
-// ---------------------------------------------------------------------------
-
-static void test_pulse_trigger_rising_edge_fires(void) {
-    DmxChannelMapper m(0);
-    RecordingSink sink;
-
-    BlockBuf ch;
-    ch.set(DmxChannelMapper::kMasterIntensity, 255)
-      .set(DmxChannelMapper::kPulseR, 200)
-      .set(DmxChannelMapper::kPulseTrigger, 200);
-    m.process(ch.data(), kBlockChannels, 0, sink);
-
-    TEST_ASSERT_EQUAL_size_t(1, sink.pulses.size());
-    TEST_ASSERT_EQUAL_UINT8(200, sink.pulses[0].ev.r);
-    TEST_ASSERT_EQUAL_STRING("00:00", sink.pulses[0].target);
-}
-
-static void test_held_trigger_fires_once(void) {
-    DmxChannelMapper m(0);
-    RecordingSink sink;
-
-    BlockBuf ch;
-    ch.set(DmxChannelMapper::kPulseTrigger, 200);
-    m.process(ch.data(), kBlockChannels, 0, sink);
-    m.process(ch.data(), kBlockChannels, 10, sink);
-    m.process(ch.data(), kBlockChannels, 20, sink);
-
-    TEST_ASSERT_EQUAL_size_t(1, sink.pulses.size());
-}
-
-static void test_trigger_drop_and_rise_refires(void) {
-    DmxChannelMapper m(0);
-    RecordingSink sink;
-
-    BlockBuf ch;
-    ch.set(DmxChannelMapper::kPulseTrigger, 200);
-    m.process(ch.data(), kBlockChannels, 0, sink);
-    TEST_ASSERT_EQUAL_size_t(1, sink.pulses.size());
-
-    ch.set(DmxChannelMapper::kPulseTrigger, 50);
-    m.process(ch.data(), kBlockChannels, 10, sink);    // disarm
-    TEST_ASSERT_EQUAL_size_t(1, sink.pulses.size());
-
-    ch.set(DmxChannelMapper::kPulseTrigger, 200);
-    m.process(ch.data(), kBlockChannels, 20, sink);    // rearm + fire
-    TEST_ASSERT_EQUAL_size_t(2, sink.pulses.size());
-}
-
-// ---------------------------------------------------------------------------
-// Master intensity scaling on pulse RGB
-// ---------------------------------------------------------------------------
-
-static void test_master_intensity_scales_pulse_rgb(void) {
-    DmxChannelMapper m(0);
-    RecordingSink sink;
-
-    BlockBuf ch;
-    ch.set(DmxChannelMapper::kMasterIntensity, 128)  // ~50%
-      .set(DmxChannelMapper::kPulseR, 200)
-      .set(DmxChannelMapper::kPulseG, 100)
-      .set(DmxChannelMapper::kPulseB, 50)
-      .set(DmxChannelMapper::kPulseTrigger, 200);
-    m.process(ch.data(), kBlockChannels, 0, sink);
-
-    TEST_ASSERT_EQUAL_size_t(1, sink.pulses.size());
-    // (channel * 128) / 255 with integer truncation
-    TEST_ASSERT_EQUAL_UINT8(100, sink.pulses[0].ev.r);  // 200*128/255 = 100
-    TEST_ASSERT_EQUAL_UINT8(50,  sink.pulses[0].ev.g);  // 100*128/255 = 50
-    TEST_ASSERT_EQUAL_UINT8(25,  sink.pulses[0].ev.b);  // 50*128/255 = 25
-}
-
-// ---------------------------------------------------------------------------
-// Pulse envelope from channels (attack / sustain / release / probability)
-// ---------------------------------------------------------------------------
-
-static void test_pulse_envelope_from_channels(void) {
-    DmxChannelMapper m(0);
-    RecordingSink sink;
-
-    BlockBuf ch;
-    ch.set(DmxChannelMapper::kPulseAttack,      0)    // T_0_MS
-      .set(DmxChannelMapper::kPulseSustain,    64)    // T_96_MS (idx 2)
-      .set(DmxChannelMapper::kPulseRelease,   128)    // T_480_MS (idx 4)
-      .set(DmxChannelMapper::kPulseProbability, 255)  // CHANCE_100 (inverted)
-      .set(DmxChannelMapper::kPulseTrigger,    200);
-    m.process(ch.data(), kBlockChannels, 0, sink);
-
-    TEST_ASSERT_EQUAL_size_t(1, sink.pulses.size());
-    TEST_ASSERT_EQUAL_UINT8(pulse::T_0_MS,      sink.pulses[0].ev.attack);
-    TEST_ASSERT_EQUAL_UINT8(pulse::T_96_MS,     sink.pulses[0].ev.sustain);
-    TEST_ASSERT_EQUAL_UINT8(pulse::T_480_MS,    sink.pulses[0].ev.release);
-    TEST_ASSERT_EQUAL_UINT8(pulse::CHANCE_100,  sink.pulses[0].ev.chance);
-}
-
-// ---------------------------------------------------------------------------
-// Strobe channel (preserved from v1)
-// ---------------------------------------------------------------------------
-
-static void test_strobe_rate_zero_no_pulses(void) {
-    DmxChannelMapper m(0);
-    RecordingSink sink;
-
-    BlockBuf ch;
-    ch.set(DmxChannelMapper::kStrobeRate, 0)
-      .set(DmxChannelMapper::kMasterIntensity, 255);
-    m.process(ch.data(), kBlockChannels, 0, sink);
-    m.process(ch.data(), kBlockChannels, 1000, sink);
-
-    TEST_ASSERT_EQUAL_size_t(0, sink.pulses.size());
-}
-
-static void test_strobe_rate_change_fires_immediately(void) {
-    DmxChannelMapper m(0);
-    RecordingSink sink;
-
-    BlockBuf ch;
-    ch.set(DmxChannelMapper::kStrobeRate, 128)
-      .set(DmxChannelMapper::kPulseR, 100);
-    m.process(ch.data(), kBlockChannels, 0, sink);
-
-    TEST_ASSERT_EQUAL_size_t(1, sink.pulses.size());
-}
-
-static void test_strobe_periodic_at_max_rate(void) {
-    DmxChannelMapper m(0);
-    RecordingSink sink;
-
-    BlockBuf ch;
-    ch.set(DmxChannelMapper::kStrobeRate, 255)
-      .set(DmxChannelMapper::kPulseR, 100);
-    m.process(ch.data(), kBlockChannels, 0, sink);
-    TEST_ASSERT_EQUAL_size_t(1, sink.pulses.size());
-
-    // At 4 Hz max, the next fire is at +250 ms.
-    m.process(ch.data(), kBlockChannels, 100, sink);
-    TEST_ASSERT_EQUAL_size_t(1, sink.pulses.size());  // not yet
-    m.process(ch.data(), kBlockChannels, 250, sink);
-    TEST_ASSERT_EQUAL_size_t(2, sink.pulses.size());
-}
-
-// ---------------------------------------------------------------------------
-// Defence + reset
-// ---------------------------------------------------------------------------
-
-static void test_short_buffer_is_noop(void) {
-    DmxChannelMapper m(0);
-    RecordingSink sink;
-
-    BlockBuf ch;
-    m.process(ch.data(), 10, 0, sink);  // < 23 channels
-    TEST_ASSERT_EQUAL_size_t(0, sink.washes.size());
-    TEST_ASSERT_EQUAL_size_t(0, sink.pulses.size());
-
-    m.process(nullptr, kBlockChannels, 0, sink);
-    TEST_ASSERT_EQUAL_size_t(0, sink.washes.size());
-}
-
-static void test_reset_clears_state(void) {
-    DmxChannelMapper m(0);
-    RecordingSink sink;
-
-    BlockBuf ch;
-    ch.set(DmxChannelMapper::kMasterIntensity, 200);
-    m.process(ch.data(), kBlockChannels, 0, sink);
-    TEST_ASSERT_EQUAL_size_t(1, sink.washes.size());
-
-    sink.clear();
-    m.reset();
-
-    // After reset, processing the same channels emits an initial wash
-    // again (wash_seeded_ flipped back to false).
-    m.process(ch.data(), kBlockChannels, 100, sink);
-    TEST_ASSERT_EQUAL_size_t(1, sink.washes.size());
-}
-
-// ---------------------------------------------------------------------------
-// Per-instance state isolation - the architectural reason for B7
-// ---------------------------------------------------------------------------
-
-static void test_two_mappers_independent_state(void) {
-    DmxChannelMapper m_g1(1);
-    DmxChannelMapper m_g2(2);
-    RecordingSink sink;
-
-    BlockBuf ch_g1;
-    ch_g1.set(DmxChannelMapper::kWashAR, 255);
-    BlockBuf ch_g2;
-    ch_g2.set(DmxChannelMapper::kWashAB, 200);
-
-    m_g1.process(ch_g1.data(), kBlockChannels, 0, sink);
-    m_g2.process(ch_g2.data(), kBlockChannels, 0, sink);
-
-    TEST_ASSERT_EQUAL_size_t(2, sink.washes.size());
-    TEST_ASSERT_EQUAL_STRING("00:01", sink.washes[0].target);
-    TEST_ASSERT_EQUAL_STRING("00:02", sink.washes[1].target);
-    TEST_ASSERT_EQUAL_UINT8(255, sink.washes[0].ev.r1);
-    TEST_ASSERT_EQUAL_UINT8(200, sink.washes[1].ev.b1);
-
-    // Now move only g1's channel; g2 must not re-emit.
-    sink.clear();
-    ch_g1.set(DmxChannelMapper::kWashAG, 128);
-    m_g1.process(ch_g1.data(), kBlockChannels, 200, sink);
-    m_g2.process(ch_g2.data(), kBlockChannels, 200, sink);
-    TEST_ASSERT_EQUAL_size_t(1, sink.washes.size());
-    TEST_ASSERT_EQUAL_STRING("00:01", sink.washes[0].target);
-}
-
-// ---------------------------------------------------------------------------
-// Enum quantization (static helpers)
-// ---------------------------------------------------------------------------
-
-static void test_quantize_time_buckets(void) {
-    TEST_ASSERT_EQUAL_UINT8(pulse::T_0_MS,    DmxChannelMapper::quantize_time(0));
-    TEST_ASSERT_EQUAL_UINT8(pulse::T_0_MS,    DmxChannelMapper::quantize_time(31));
-    TEST_ASSERT_EQUAL_UINT8(pulse::T_32_MS,   DmxChannelMapper::quantize_time(32));
-    TEST_ASSERT_EQUAL_UINT8(pulse::T_32_MS,   DmxChannelMapper::quantize_time(63));
-    TEST_ASSERT_EQUAL_UINT8(pulse::T_96_MS,   DmxChannelMapper::quantize_time(64));
-    TEST_ASSERT_EQUAL_UINT8(pulse::T_480_MS,  DmxChannelMapper::quantize_time(128));
-    TEST_ASSERT_EQUAL_UINT8(pulse::T_3840_MS, DmxChannelMapper::quantize_time(224));
-    TEST_ASSERT_EQUAL_UINT8(pulse::T_3840_MS, DmxChannelMapper::quantize_time(255));
-}
-
-static void test_quantize_chance_inverted_buckets(void) {
-    // Low slider -> low chance (CHANCE_4 is "almost never fires");
-    // high slider -> high chance (CHANCE_100 is "every Lume fires").
-    TEST_ASSERT_EQUAL_UINT8(pulse::CHANCE_4,   DmxChannelMapper::quantize_chance(0));
-    TEST_ASSERT_EQUAL_UINT8(pulse::CHANCE_4,   DmxChannelMapper::quantize_chance(31));
-    TEST_ASSERT_EQUAL_UINT8(pulse::CHANCE_10,  DmxChannelMapper::quantize_chance(32));
-    TEST_ASSERT_EQUAL_UINT8(pulse::CHANCE_50,  DmxChannelMapper::quantize_chance(128));
-    TEST_ASSERT_EQUAL_UINT8(pulse::CHANCE_100, DmxChannelMapper::quantize_chance(224));
-    TEST_ASSERT_EQUAL_UINT8(pulse::CHANCE_100, DmxChannelMapper::quantize_chance(255));
-}
-
-// ---------------------------------------------------------------------------
-// Raw-RGB path (EMF artist-stage feature 2026-06-23)
-// ---------------------------------------------------------------------------
-
-static void test_raw_disabled_does_not_emit_static_wash(void) {
-    // kRawEnable below the 128 threshold -> FX path runs as normal.
-    DmxChannelMapper m(0);
-    RecordingSink sink;
-    BlockBuf b;
-    b.set(DmxChannelMapper::kRawR, 255)
-     .set(DmxChannelMapper::kRawG, 128)
-     .set(DmxChannelMapper::kRawB, 64)
-     .set(DmxChannelMapper::kRawEnable, 127);   // just under threshold
-    m.process(b.data(), kBlockChannels, /*now_ms=*/0, sink);
-    // We expect at most the normal wash-seeding emit; that emit comes
-    // from the FX wash channels which are all zero - the contents are
-    // not what this test cares about. Critically the emitted wash must
-    // NOT be the raw RGB triplet (which would be 255/128/64 on r1/r2).
-    for (const auto& rw : sink.washes) { const auto& w = rw.ev;
-        TEST_ASSERT_NOT_EQUAL(255, w.r1);
-        TEST_ASSERT_NOT_EQUAL(255, w.r2);
+    TEST_ASSERT_EQUAL_UINT32(1, count_mode(sink.washes, 2));
+    // Find the mode-2 wash and inspect it.
+    for (const auto& w : sink.washes) {
+        if (w.ev.led_mode == 2) {
+            TEST_ASSERT_EQUAL_UINT8(0xA5, w.ev.led_modifier1);
+            TEST_ASSERT_EQUAL_UINT8(0x00, w.ev.led_modifier2);
+            TEST_ASSERT_EQUAL_UINT8(255,  w.ev.r1);
+            TEST_ASSERT_EQUAL_UINT8(128,  w.ev.g1);
+            TEST_ASSERT_EQUAL_UINT8(0,    w.ev.b1);
+        }
     }
 }
 
-static void test_raw_enabled_emits_static_wash(void) {
-    DmxChannelMapper m(0);
+static void test_pattern_mask_zero_does_not_emit(void) {
+    DmxChannelMapper m(1);
     RecordingSink sink;
-    BlockBuf b;
-    b.set(DmxChannelMapper::kMasterIntensity, 255)
-     .set(DmxChannelMapper::kRawR, 200)
-     .set(DmxChannelMapper::kRawG, 100)
-     .set(DmxChannelMapper::kRawB, 50)
-     .set(DmxChannelMapper::kRawEnable, 200);
-    m.process(b.data(), kBlockChannels, /*now_ms=*/0, sink);
-    // Exactly one wash event, static (r1 == r2 etc.), with the raw
-    // RGB triplet at full master, cycle_ms == 0, infinite TTL.
-    TEST_ASSERT_EQUAL_INT(1, sink.washes.size());
-    const auto& w = sink.washes[0].ev;
-    TEST_ASSERT_EQUAL_UINT8(200, w.r1);  TEST_ASSERT_EQUAL_UINT8(200, w.r2);
-    TEST_ASSERT_EQUAL_UINT8(100, w.g1);  TEST_ASSERT_EQUAL_UINT8(100, w.g2);
-    TEST_ASSERT_EQUAL_UINT8(50,  w.b1);  TEST_ASSERT_EQUAL_UINT8(50,  w.b2);
-    TEST_ASSERT_EQUAL_UINT16(0, w.cycle_ms);
-    TEST_ASSERT_EQUAL_UINT16(0, w.ttl_seconds);
-    TEST_ASSERT_EQUAL_UINT8(255, w.intensity);
+    auto block = blank_block();
+    // Mask stays 0; colour set.
+    block[DmxChannelMapper::kPatternR] = 255;
+    m.process(block.data(), kBlockSize, 0, sink);
+    TEST_ASSERT_EQUAL_UINT32(0, count_mode(sink.washes, 2));
 }
 
-static void test_raw_scales_by_master(void) {
-    // EMF stage team's LD-fixture convention: Master is the dimmer.
-    // Raw RGB at 200 with master at 128 emits ~100 on the wire.
-    DmxChannelMapper m(0);
+static void test_pattern_mask_high_nibble_only_four_bits(void) {
+    DmxChannelMapper m(1);
     RecordingSink sink;
-    BlockBuf b;
-    b.set(DmxChannelMapper::kMasterIntensity, 128)
-     .set(DmxChannelMapper::kRawR, 200)
-     .set(DmxChannelMapper::kRawG, 200)
-     .set(DmxChannelMapper::kRawB, 200)
-     .set(DmxChannelMapper::kRawEnable, 200);
-    m.process(b.data(), kBlockChannels, /*now_ms=*/0, sink);
-    TEST_ASSERT_EQUAL_INT(1, sink.washes.size());
-    // 200 * 128 / 255 = 100.39 -> rounds to 100. Allow +/- 1 for
-    // integer-division choice.
-    const uint8_t scaled = sink.washes[0].ev.r1;
-    TEST_ASSERT_TRUE(scaled >= 99 && scaled <= 101);
-}
+    auto block = blank_block();
+    // Full 12-bit mask: low byte 0xFF, high nibble 0x0F → 0x0FFF.
+    // Upper 4 bits of mask_hi must be ignored.
+    block[DmxChannelMapper::kPatternMaskLo] = 0xFF;
+    block[DmxChannelMapper::kPatternMaskHi] = 0xFF;   // top nibble ignored
+    block[DmxChannelMapper::kPatternR]      = 10;
+    m.process(block.data(), kBlockSize, 0, sink);
 
-static void test_raw_unchanged_does_not_reemit(void) {
-    // After the initial emit, identical raw values across ticks must
-    // not produce duplicate washes - same idempotency contract as the
-    // FX wash path.
-    DmxChannelMapper m(0);
-    RecordingSink sink;
-    BlockBuf b;
-    b.set(DmxChannelMapper::kMasterIntensity, 255)
-     .set(DmxChannelMapper::kRawR, 100)
-     .set(DmxChannelMapper::kRawG, 100)
-     .set(DmxChannelMapper::kRawB, 100)
-     .set(DmxChannelMapper::kRawEnable, 200);
-    m.process(b.data(), kBlockChannels, /*now_ms=*/0, sink);
-    m.process(b.data(), kBlockChannels, /*now_ms=*/1000, sink);
-    m.process(b.data(), kBlockChannels, /*now_ms=*/2000, sink);
-    TEST_ASSERT_EQUAL_INT(1, sink.washes.size());
+    for (const auto& w : sink.washes) {
+        if (w.ev.led_mode == 2) {
+            TEST_ASSERT_EQUAL_UINT8(0xFF, w.ev.led_modifier1);
+            TEST_ASSERT_EQUAL_UINT8(0x0F, w.ev.led_modifier2);   // low 4 bits only
+        }
+    }
 }
-
-static void test_raw_change_reemits(void) {
-    DmxChannelMapper m(0);
-    RecordingSink sink;
-    BlockBuf b;
-    b.set(DmxChannelMapper::kMasterIntensity, 255)
-     .set(DmxChannelMapper::kRawR, 100)
-     .set(DmxChannelMapper::kRawEnable, 200);
-    m.process(b.data(), kBlockChannels, /*now_ms=*/0,    sink);
-    // Past the kMinWashEmitGapMs debounce so the new colour can emit.
-    b.set(DmxChannelMapper::kRawR, 200);
-    m.process(b.data(), kBlockChannels, /*now_ms=*/1000, sink);
-    TEST_ASSERT_EQUAL_INT(2, sink.washes.size());
-    TEST_ASSERT_EQUAL_UINT8(100, sink.washes[0].ev.r1);
-    TEST_ASSERT_EQUAL_UINT8(200, sink.washes[1].ev.r1);
-}
-
-static void test_raw_suppresses_fx_pulse(void) {
-    // Pulse-trigger rising edge that would normally fire a LIGHT_PULSE
-    // must be SUPPRESSED while raw mode is active - the stage team
-    // wants dumb-fixture behaviour, no surprise flashes.
-    DmxChannelMapper m(0);
-    RecordingSink sink;
-    BlockBuf b;
-    b.set(DmxChannelMapper::kMasterIntensity, 255)
-     .set(DmxChannelMapper::kPulseR, 255)
-     .set(DmxChannelMapper::kPulseTrigger, 255)   // rising edge
-     .set(DmxChannelMapper::kRawR, 50)
-     .set(DmxChannelMapper::kRawEnable, 200);
-    m.process(b.data(), kBlockChannels, /*now_ms=*/0, sink);
-    TEST_ASSERT_EQUAL_INT(0, sink.pulses.size());
-    // Only the raw wash fired.
-    TEST_ASSERT_EQUAL_INT(1, sink.washes.size());
-}
-
-static void test_raw_disengage_reseeds_fx_wash(void) {
-    // Engage raw mode -> raw wash emitted. Disengage raw -> FX wash
-    // path must re-emit on the next tick (even if FX channels are
-    // unchanged from before raw mode engaged) so receivers don't keep
-    // showing the stale raw colour.
-    DmxChannelMapper m(0);
-    RecordingSink sink;
-    BlockBuf b;
-    b.set(DmxChannelMapper::kMasterIntensity, 255)
-     .set(DmxChannelMapper::kWashAR, 50)
-     .set(DmxChannelMapper::kWashAG, 50)
-     .set(DmxChannelMapper::kWashAB, 50)
-     .set(DmxChannelMapper::kWashIntensity, 200);
-    // Tick 1: no raw -> FX wash emits (seeded).
-    m.process(b.data(), kBlockChannels, /*now_ms=*/0, sink);
-    TEST_ASSERT_EQUAL_INT(1, sink.washes.size());
-    // Tick 2: engage raw with a different colour.
-    b.set(DmxChannelMapper::kRawR, 200)
-     .set(DmxChannelMapper::kRawG, 0)
-     .set(DmxChannelMapper::kRawB, 0)
-     .set(DmxChannelMapper::kRawEnable, 200);
-    m.process(b.data(), kBlockChannels, /*now_ms=*/1000, sink);
-    TEST_ASSERT_EQUAL_INT(2, sink.washes.size());
-    TEST_ASSERT_EQUAL_UINT8(200, sink.washes[1].ev.r1);
-    // Tick 3: disengage raw.
-    b.set(DmxChannelMapper::kRawEnable, 0);
-    m.process(b.data(), kBlockChannels, /*now_ms=*/2000, sink);
-    // FX wash re-emitted with the original FX channel values, even
-    // though the FX channels themselves haven't changed since tick 1.
-    TEST_ASSERT_EQUAL_INT(3, sink.washes.size());
-    TEST_ASSERT_EQUAL_UINT8(50, sink.washes[2].ev.r1);
-}
-
 
 // ---------------------------------------------------------------------------
-// preview_rgb - steady-state colour preview (AtomS3R Director dashboard)
+// Short-buffer defence
 // ---------------------------------------------------------------------------
 
-static void test_preview_short_or_null_slice_is_black(void) {
-    uint8_t r = 9, g = 9, b = 9;
-    BlockBuf buf;
-    buf.set(DmxChannelMapper::kWashAR, 255)
-       .set(DmxChannelMapper::kMasterIntensity, 255)
-       .set(DmxChannelMapper::kWashIntensity, 255);
-    DmxChannelMapper::preview_rgb(buf.data(), kBlockChannels - 1, r, g, b);
-    TEST_ASSERT_EQUAL_UINT8(0, r);
-    TEST_ASSERT_EQUAL_UINT8(0, g);
-    TEST_ASSERT_EQUAL_UINT8(0, b);
-
-    r = g = b = 9;
-    DmxChannelMapper::preview_rgb(nullptr, kBlockChannels, r, g, b);
-    TEST_ASSERT_EQUAL_UINT8(0, r);
-    TEST_ASSERT_EQUAL_UINT8(0, g);
-    TEST_ASSERT_EQUAL_UINT8(0, b);
+static void test_short_slice_is_noop(void) {
+    DmxChannelMapper m(1);
+    RecordingSink sink;
+    auto block = blank_block();
+    m.process(block.data(), /*channel_count=*/kBlockSize - 1, 0, sink);
+    TEST_ASSERT_EQUAL_UINT32(0, sink.washes.size());
+    TEST_ASSERT_EQUAL_UINT32(0, sink.gains.size());
 }
 
-static void test_preview_wash_scales_by_intensity_and_master(void) {
-    // FX path: anchor A x (intensity x master / 255) / 255 - the same
-    // collapsed product a Lume displays from the wire's separate anchor +
-    // intensity fields.
-    BlockBuf buf;
-    buf.set(DmxChannelMapper::kMasterIntensity, 128)
-       .set(DmxChannelMapper::kWashAR, 200)
-       .set(DmxChannelMapper::kWashAG, 100)
-       .set(DmxChannelMapper::kWashAB, 0)
-       .set(DmxChannelMapper::kWashIntensity, 255);
-    uint8_t r, g, b;
-    DmxChannelMapper::preview_rgb(buf.data(), kBlockChannels, r, g, b);
-    // intensity = 255*128/255 = 128; r = 200*128/255 = 100; g = 100*128/255 = 50.
+// ---------------------------------------------------------------------------
+// Preview
+// ---------------------------------------------------------------------------
+
+static void test_preview_master_override(void) {
+    auto block = blank_block();
+    block[DmxChannelMapper::kMasterR] = 200;
+    block[DmxChannelMapper::kMasterG] = 100;
+    block[DmxChannelMapper::kMasterB] = 50;
+    uint8_t r = 0, g = 0, b = 0;
+    DmxChannelMapper::preview_rgb(block.data(), kBlockSize, r, g, b);
+    TEST_ASSERT_EQUAL_UINT8(200, r);
+    TEST_ASSERT_EQUAL_UINT8(100, g);
+    TEST_ASSERT_EQUAL_UINT8(50,  b);
+}
+
+static void test_preview_per_led_average(void) {
+    auto block = blank_block();
+    // Half the LEDs red at 200, half black. Average R = 100.
+    for (uint8_t i = 0; i < 6; ++i) {
+        block[DmxChannelMapper::kLed1R + i * 3] = 200;
+    }
+    uint8_t r = 0, g = 0, b = 0;
+    DmxChannelMapper::preview_rgb(block.data(), kBlockSize, r, g, b);
     TEST_ASSERT_EQUAL_UINT8(100, r);
-    TEST_ASSERT_EQUAL_UINT8(50,  g);
+    TEST_ASSERT_EQUAL_UINT8(0,   g);
     TEST_ASSERT_EQUAL_UINT8(0,   b);
 }
 
-static void test_preview_wash_zero_intensity_is_black(void) {
-    BlockBuf buf;
-    buf.set(DmxChannelMapper::kMasterIntensity, 255)
-       .set(DmxChannelMapper::kWashAR, 255)
-       .set(DmxChannelMapper::kWashAG, 255)
-       .set(DmxChannelMapper::kWashAB, 255);
-    // kWashIntensity left at 0.
-    uint8_t r, g, b;
-    DmxChannelMapper::preview_rgb(buf.data(), kBlockChannels, r, g, b);
-    TEST_ASSERT_EQUAL_UINT8(0, r);
-    TEST_ASSERT_EQUAL_UINT8(0, g);
-    TEST_ASSERT_EQUAL_UINT8(0, b);
-}
-
-static void test_preview_raw_overrides_wash(void) {
-    // Raw enable high: preview shows the master-scaled raw colour and
-    // ignores the wash channels entirely.
-    BlockBuf buf;
-    buf.set(DmxChannelMapper::kMasterIntensity, 255)
-       .set(DmxChannelMapper::kWashAR, 255)
-       .set(DmxChannelMapper::kWashIntensity, 255)
-       .set(DmxChannelMapper::kRawR, 10)
-       .set(DmxChannelMapper::kRawG, 20)
-       .set(DmxChannelMapper::kRawB, 30)
-       .set(DmxChannelMapper::kRawEnable, DmxChannelMapper::kRawEnableThreshold);
-    uint8_t r, g, b;
-    DmxChannelMapper::preview_rgb(buf.data(), kBlockChannels, r, g, b);
-    TEST_ASSERT_EQUAL_UINT8(10, r);
-    TEST_ASSERT_EQUAL_UINT8(20, g);
-    TEST_ASSERT_EQUAL_UINT8(30, b);
-}
-
-static void test_preview_raw_min1_floor_matches_wire(void) {
-    // Non-zero LD input never scales to 0 on the raw path (the anti-
-    // flicker floor in maybe_emit_raw_wash_on_change); the preview must
-    // agree with the wire byte-for-byte. 5 * 50 / 255 = 0 -> floored to 1.
-    BlockBuf buf;
-    buf.set(DmxChannelMapper::kMasterIntensity, 50)
-       .set(DmxChannelMapper::kRawR, 5)
-       .set(DmxChannelMapper::kRawEnable, 255);
-    uint8_t r, g, b;
-    DmxChannelMapper::preview_rgb(buf.data(), kBlockChannels, r, g, b);
-    TEST_ASSERT_EQUAL_UINT8(1, r);
-    TEST_ASSERT_EQUAL_UINT8(0, g);  // genuine zero stays zero
-    TEST_ASSERT_EQUAL_UINT8(0, b);
-}
-
 // ---------------------------------------------------------------------------
-// Entry point
+// Target isolation
 // ---------------------------------------------------------------------------
+
+static void test_two_mappers_isolate_state(void) {
+    DmxChannelMapper m1(1), m2(2);
+    RecordingSink sink;
+    auto block = blank_block();
+
+    // Seed both with a different gain.
+    block[DmxChannelMapper::kMasterGain] = 128;
+    m1.process(block.data(), kBlockSize, 0, sink);
+    block[DmxChannelMapper::kMasterGain] = 200;
+    m2.process(block.data(), kBlockSize, 0, sink);
+
+    // Each should have emitted its own LIGHT_GAIN with its own target.
+    bool saw_g1 = false, saw_g2 = false;
+    for (const auto& g : sink.gains) {
+        if (g.target == "00:01") { TEST_ASSERT_EQUAL_UINT8(128, g.gain); saw_g1 = true; }
+        if (g.target == "00:02") { TEST_ASSERT_EQUAL_UINT8(200, g.gain); saw_g2 = true; }
+    }
+    TEST_ASSERT_TRUE(saw_g1);
+    TEST_ASSERT_TRUE(saw_g2);
+}
 
 int main(int, char**) {
     UNITY_BEGIN();
-    RUN_TEST(test_target_string_broadcast);
-    RUN_TEST(test_target_string_groups);
-    RUN_TEST(test_first_call_emits_initial_wash);
-    RUN_TEST(test_unchanged_channels_no_reemit);
-    RUN_TEST(test_anchor_change_reemits_wash);
-    RUN_TEST(test_cycle_change_reemits_wash);
-    RUN_TEST(test_intensity_change_reemits_wash);
-    RUN_TEST(test_ttl_16bit_le_packing);
-    RUN_TEST(test_pulse_response_threshold);
-    RUN_TEST(test_wash_attack_release_pass_through);
-    RUN_TEST(test_wash_reemit_debounced);
-    RUN_TEST(test_pulse_trigger_rising_edge_fires);
-    RUN_TEST(test_held_trigger_fires_once);
-    RUN_TEST(test_trigger_drop_and_rise_refires);
-    RUN_TEST(test_master_intensity_scales_pulse_rgb);
-    RUN_TEST(test_pulse_envelope_from_channels);
-    RUN_TEST(test_strobe_rate_zero_no_pulses);
-    RUN_TEST(test_strobe_rate_change_fires_immediately);
-    RUN_TEST(test_strobe_periodic_at_max_rate);
-    RUN_TEST(test_short_buffer_is_noop);
-    RUN_TEST(test_reset_clears_state);
-    RUN_TEST(test_two_mappers_independent_state);
-    RUN_TEST(test_quantize_time_buckets);
-    RUN_TEST(test_quantize_chance_inverted_buckets);
-    RUN_TEST(test_raw_disabled_does_not_emit_static_wash);
-    RUN_TEST(test_raw_enabled_emits_static_wash);
-    RUN_TEST(test_raw_scales_by_master);
-    RUN_TEST(test_raw_unchanged_does_not_reemit);
-    RUN_TEST(test_raw_change_reemits);
-    RUN_TEST(test_raw_suppresses_fx_pulse);
-    RUN_TEST(test_raw_disengage_reseeds_fx_wash);
-    RUN_TEST(test_preview_short_or_null_slice_is_black);
-    RUN_TEST(test_preview_wash_scales_by_intensity_and_master);
-    RUN_TEST(test_preview_wash_zero_intensity_is_black);
-    RUN_TEST(test_preview_raw_overrides_wash);
-    RUN_TEST(test_preview_raw_min1_floor_matches_wire);
+    RUN_TEST(test_target_string_format);
+    RUN_TEST(test_first_pass_emits_one_wash_per_led);
+    RUN_TEST(test_single_led_change_emits_only_that_led);
+    RUN_TEST(test_master_override_emits_mode_0_wash);
+    RUN_TEST(test_master_off_falls_back_to_per_led);
+    RUN_TEST(test_gain_seeded_on_first_pass);
+    RUN_TEST(test_gain_change_emits_new_frame);
+    RUN_TEST(test_gain_unchanged_does_not_reemit);
+    RUN_TEST(test_pattern_mask_non_zero_emits_mode_2_wash);
+    RUN_TEST(test_pattern_mask_zero_does_not_emit);
+    RUN_TEST(test_pattern_mask_high_nibble_only_four_bits);
+    RUN_TEST(test_short_slice_is_noop);
+    RUN_TEST(test_preview_master_override);
+    RUN_TEST(test_preview_per_led_average);
+    RUN_TEST(test_two_mappers_isolate_state);
     return UNITY_END();
 }

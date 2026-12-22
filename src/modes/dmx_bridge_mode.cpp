@@ -64,15 +64,18 @@ DmxAdapter* dmx_adapter_or_null() { return &dmx_adapter(); }
 DmxAdapter* dmx_adapter_or_null() { return nullptr; }
 #endif
 
-// Sink that forwards mapper events to DAL::render_fx / render_wash.
+// Sink that forwards mapper events to DAL::render_wash / render_gain.
 // One instance per mode; lifetime matches the mode singleton.
+// render_fx is no longer wired - the gain universe layout has no
+// pulse channels (pulses belong to the show-cue layer, not the LD
+// console in this design).
 class DalRenderSink : public DmxChannelMapper::Sink {
 public:
-    void on_pulse(const char* target, const RgbPulseEvent& ev) override {
-        DAL::render_fx(target, ev);
-    }
     void on_wash(const char* target, const LightWashEvent& ev) override {
         DAL::render_wash(target, ev);
+    }
+    void on_gain(const char* target, uint8_t gain) override {
+        DAL::render_gain(target, gain);
     }
 };
 DalRenderSink s_sink;
@@ -100,23 +103,25 @@ constexpr uint16_t DmxBridgeMode::kBlockBase[DmxBridgeMode::kBlockCount];
 constexpr uint16_t DmxBridgeMode::kBlockSize[DmxBridgeMode::kBlockCount];
 
 DmxBridgeMode::DmxBridgeMode()
-    : mapper_broadcast_(0),
-      mapper_g1_(1),
+    : mapper_g1_(1),
       mapper_g2_(2),
       mapper_g3_(3),
       mapper_g4_(4),
       mapper_g5_(5),
-      mapper_g6_(6) {}
+      mapper_g6_(6),
+      mapper_g7_(7),
+      mapper_g8_(8) {}
 
 DmxChannelMapper* DmxBridgeMode::mapper_at(size_t i) {
     switch (i) {
-        case 0: return &mapper_broadcast_;
-        case 1: return &mapper_g1_;
-        case 2: return &mapper_g2_;
-        case 3: return &mapper_g3_;
-        case 4: return &mapper_g4_;
-        case 5: return &mapper_g5_;
-        case 6: return &mapper_g6_;
+        case 0: return &mapper_g1_;
+        case 1: return &mapper_g2_;
+        case 2: return &mapper_g3_;
+        case 3: return &mapper_g4_;
+        case 4: return &mapper_g5_;
+        case 5: return &mapper_g6_;
+        case 6: return &mapper_g7_;
+        case 7: return &mapper_g8_;
         default: return nullptr;
     }
 }
@@ -158,6 +163,40 @@ void DmxBridgeMode::run_mappers(const uint8_t* universe_buf,
         if (copied < base + size) continue;
         mapper_at(i)->process(universe_buf + base, size, now, s_sink);
     }
+    run_global_block(universe_buf, copied, now);
+}
+
+void DmxBridgeMode::run_global_block(const uint8_t* universe_buf,
+                                      uint16_t copied,
+                                      uint32_t now) {
+    // Require the slice to reach the global block's last byte.
+    if (copied <= kBlackoutOffset) return;
+
+    const uint8_t grand_master = universe_buf[kGrandMasterOffset];
+    const bool    blackout_on  = universe_buf[kBlackoutOffset] >= kBlackoutThreshold;
+
+    const bool changed = !global_seeded_
+        || (grand_master != last_grand_master_)
+        || (blackout_on  != last_blackout_on_);
+    if (!changed) return;
+    if (global_seeded_ &&
+        (now - last_global_emit_ms_) < kMinGlobalEmitGapMs) {
+        return;
+    }
+
+    // Blackout wins: force fleet gain to 0 regardless of grand master.
+    // Otherwise the grand master byte IS the fleet-wide gain for every
+    // Lume that hasn't received a more-specific per-group LIGHT_GAIN
+    // since the broadcast. Per-group LIGHT_GAINs the mapper emits
+    // overwrite this one; a later grand-master move re-broadcasts and
+    // flattens them until the next per-group DMX move happens.
+    const uint8_t effective = blackout_on ? 0 : grand_master;
+    DAL::render_gain("00:00", effective);
+
+    last_grand_master_   = grand_master;
+    last_blackout_on_    = blackout_on;
+    global_seeded_       = true;
+    last_global_emit_ms_ = now;
 }
 
 void DmxBridgeMode::enter() {
