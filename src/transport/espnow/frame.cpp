@@ -89,6 +89,7 @@ bool is_known_message_type(uint8_t raw) {
         case static_cast<uint8_t>(MessageType::UidAnnounce):
         case static_cast<uint8_t>(MessageType::ConfigWrite):
         case static_cast<uint8_t>(MessageType::ConfigAck):
+        case static_cast<uint8_t>(MessageType::LightGain):
         case static_cast<uint8_t>(MessageType::Extension):
             return true;
         default:
@@ -343,6 +344,17 @@ size_t encode_config_ack(uint8_t* buf, size_t buf_len, const Header& hdr,
     std::memcpy(buf + kHeaderSize + 4, p.responder_numonce, 8);
     buf[kHeaderSize + 12] = p.status;
     buf[kHeaderSize + 13] = p.applied_keys;
+    return total;
+}
+
+size_t encode_light_gain(uint8_t* buf, size_t buf_len, const Header& hdr,
+                         const LightGainPayload& p) {
+    constexpr size_t total = kHeaderSize + kLightGainPayloadLen;
+    if (buf_len < total) return 0;
+    write_header(buf, hdr, MessageType::LightGain, kLightGainPayloadLen);
+    buf[kHeaderSize + 0] = p.target_class;
+    write_u16_le(buf + kHeaderSize + 1, p.target_group);
+    buf[kHeaderSize + 3] = p.gain;
     return total;
 }
 
@@ -725,6 +737,22 @@ DecodeResult decode_config_ack(const Header& hdr,
     std::memcpy(out.responder_numonce, payload + 4, 8);
     out.status        = payload[12];
     out.applied_keys  = payload[13];
+    return DecodeResult::Ok;
+}
+
+DecodeResult decode_light_gain(const Header& hdr,
+                               const uint8_t* payload, size_t payload_len,
+                               LightGainPayload& out) {
+    if (hdr.message_type != MessageType::LightGain) {
+        return DecodeResult::InvalidMessageType;
+    }
+    if (hdr.payload_len != kLightGainPayloadLen ||
+        payload_len     != kLightGainPayloadLen) {
+        return DecodeResult::PayloadLenMismatch;
+    }
+    out.target_class = payload[0];
+    out.target_group = read_u16_le(payload + 1);
+    out.gain         = payload[3];
     return DecodeResult::Ok;
 }
 

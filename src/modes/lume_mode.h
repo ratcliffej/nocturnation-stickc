@@ -302,6 +302,11 @@ private:
     void fan_out_light_wash      (const transport::espnow::LightWashPayload& p);
     void fan_out_light_wash_end  (const transport::espnow::LightWashEndPayload& p);
     void fan_out_light_wash_pulse(const transport::espnow::LightWashPulsePayload& p);
+    // DMX gain bridge (Epic DMX gain bridge B2). Applies the per-group
+    // gain to the LedStrip driver's live multiplier. Target_class +
+    // target_group filter matches the wash family. Hosts without an
+    // LedStrip driver (no AddressableLeds capability) silently drop.
+    void fan_out_light_gain      (const transport::espnow::LightGainPayload& p);
 
     void on_recv(const hal::ESPNowMessage& m);
 

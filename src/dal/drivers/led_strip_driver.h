@@ -216,6 +216,32 @@ public:
     // reallocates the buffer so show() only walks the configured count.
     void set_pixel_count(size_t n);
 
+    // -------------------------------------------------------------------------
+    // DMX gain bridge (Epic DMX gain bridge B2)
+    // -------------------------------------------------------------------------
+    //
+    // Per-driver live multiplier applied on top of the wash+pulse render
+    // just before scale_channel / set_pixel. 128 means "render the Lume's
+    // baseline exactly" (unity). 0 forces every pixel black regardless
+    // of baseline. >128 is overdrive - only honoured when
+    // set_overdrive_allowed(true) has been called (USB-detect gate in
+    // LumeMode); otherwise the driver clamps effective gain at 128 so
+    // the fleet brightness cap still bounds battery-powered Lumes.
+    //
+    // gain composes multiplicatively with brightness_pct_ (device
+    // brightness) and the per-wash intensity in compute_wash_baseline:
+    //   out = clip255(baseline_rgb * brightness_pct_/100 * gain/128)
+    // scale_channel's existing clip255 handles the >255 saturation path.
+    void set_gain(uint8_t gain);
+    uint8_t gain() const { return gain_; }
+
+    // Policy switch (owned by LumeMode via USB-detect). When false, the
+    // driver clamps any gain > 128 down to 128 at render time so a
+    // battery-powered Lume stays within its brightness envelope. When
+    // true, overdrive (gain > 128) passes through verbatim.
+    void set_overdrive_allowed(bool allowed) { overdrive_allowed_ = allowed; }
+    bool overdrive_allowed() const { return overdrive_allowed_; }
+
 private:
     // Most-recent pulse colour + envelope, shared across all pixels
     // currently rendering this pulse's envelope. A new pulse arriving
@@ -270,6 +296,11 @@ private:
 
     // Group size for CHANCE rolls. 1 = per-pixel (original Phase 1).
     uint16_t group_size_ = 1;
+
+    // DMX gain bridge (B2). Defaults to unity (128 = 100 %) so an
+    // out-of-the-box driver renders the baseline exactly as today.
+    uint8_t gain_              = 128;   // == transport::espnow::kLightGainUnity
+    bool    overdrive_allowed_ = false; // LumeMode flips true on USB-detect
 
     // Active strip - the override (test) or HAL::led_strip() (production).
     hal::LedStrip* active_strip() const;

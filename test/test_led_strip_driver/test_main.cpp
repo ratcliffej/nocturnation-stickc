@@ -29,6 +29,7 @@
 #include "hal/hal.h"
 #include "pixmob_protocol.h"
 #include "dal/drivers/led_strip_driver.h"
+#include "transport/espnow/frame.h"   // kLightGainUnity
 
 using nocturnation::dal::LedStripDriver;
 using nocturnation::dal::led_strip_driver_instance;
@@ -163,6 +164,10 @@ void reset_driver() {
     // Tick to flush release transition.
     s_now_ms += 10;
     drv->loop_tick();
+    // DMX gain bridge: reset gain + overdrive gate so a previous test's
+    // settings don't leak into the next test's baseline assertions.
+    drv->set_gain(nocturnation::transport::espnow::kLightGainUnity);
+    drv->set_overdrive_allowed(false);
     // Reset mock + RNG indices.
     s_strip = RecordingStrip{};
     s_rng_idx = 0;
@@ -654,6 +659,122 @@ static void test_overlay_disabled_yields_pixel_0_to_wash(void) {
 }
 
 // =============================================================================
+// DMX gain bridge (Epic B2)
+// =============================================================================
+
+static void test_gain_unity_renders_baseline_exactly(void) {
+    // gain = 128 is the "render baseline" fixed point - a pre-gain
+    // driver and a gain-at-unity driver must produce identical pixels.
+    auto* drv = led_strip_driver_instance();
+    drv->set_brightness_percent(100);
+    drv->set_gain(nocturnation::transport::espnow::kLightGainUnity);
+    drv->send_wash(0, make_wash(200, 100, 50));
+    s_now_ms += 50;
+    drv->loop_tick();
+    for (size_t i = 0; i < kPixelCount; ++i) {
+        TEST_ASSERT_EQUAL_UINT8(200, s_strip.pixels[i].r);
+        TEST_ASSERT_EQUAL_UINT8(100, s_strip.pixels[i].g);
+        TEST_ASSERT_EQUAL_UINT8(50,  s_strip.pixels[i].b);
+    }
+}
+
+static void test_gain_half_halves_every_channel(void) {
+    // gain = 64 means ~50 % - every channel scales by 64/128 = 0.5.
+    auto* drv = led_strip_driver_instance();
+    drv->set_brightness_percent(100);
+    drv->set_gain(64);
+    drv->send_wash(0, make_wash(200, 100, 50));
+    s_now_ms += 50;
+    drv->loop_tick();
+    for (size_t i = 0; i < kPixelCount; ++i) {
+        const uint8_t r = s_strip.pixels[i].r;
+        const uint8_t g = s_strip.pixels[i].g;
+        const uint8_t b = s_strip.pixels[i].b;
+        // ~100, ~50, ~25 (±2 for round-to-nearest).
+        TEST_ASSERT_TRUE_MESSAGE(r >= 98 && r <= 102, "gain 64 should halve red");
+        TEST_ASSERT_TRUE_MESSAGE(g >= 48 && g <= 52,  "gain 64 should halve green");
+        TEST_ASSERT_TRUE_MESSAGE(b >= 23 && b <= 27,  "gain 64 should halve blue");
+    }
+}
+
+static void test_gain_zero_forces_black(void) {
+    // gain = 0 is the blackout path - every pixel must render (0,0,0)
+    // regardless of baseline.
+    auto* drv = led_strip_driver_instance();
+    drv->set_brightness_percent(100);
+    drv->send_wash(0, make_wash(255, 255, 255));
+    s_now_ms += 50;
+    drv->loop_tick();
+    // Pre-blackout sanity: baseline is lit.
+    TEST_ASSERT_EQUAL_UINT8(255, s_strip.pixels[0].r);
+
+    drv->set_gain(nocturnation::transport::espnow::kLightGainBlackout);
+    s_now_ms += 10;
+    drv->loop_tick();
+    for (size_t i = 0; i < kPixelCount; ++i) {
+        TEST_ASSERT_EQUAL_UINT8(0, s_strip.pixels[i].r);
+        TEST_ASSERT_EQUAL_UINT8(0, s_strip.pixels[i].g);
+        TEST_ASSERT_EQUAL_UINT8(0, s_strip.pixels[i].b);
+    }
+}
+
+static void test_gain_overdrive_without_usb_clamps_at_unity(void) {
+    // Battery-powered Lume: gain > 128 must clamp at 128 so the
+    // fleet brightness cap still bounds the render. Use a baseline of
+    // 100 so unity renders 100 and a (notional) 200 % overdrive would
+    // otherwise render 200.
+    auto* drv = led_strip_driver_instance();
+    drv->set_brightness_percent(100);
+    drv->set_overdrive_allowed(false);   // battery mode
+    drv->set_gain(255);                  // request ~200 %
+    drv->send_wash(0, make_wash(100, 0, 0));
+    s_now_ms += 50;
+    drv->loop_tick();
+    for (size_t i = 0; i < kPixelCount; ++i) {
+        const uint8_t r = s_strip.pixels[i].r;
+        TEST_ASSERT_TRUE_MESSAGE(r >= 98 && r <= 102,
+            "overdrive without USB must clamp at unity (~100, not ~200)");
+    }
+}
+
+static void test_gain_overdrive_with_usb_saturates_channels(void) {
+    // USB-powered Lume: gain 255 ≈ 199 %. A baseline red 100 should
+    // render at ~199 (still below 255 so no saturation yet). A baseline
+    // red 200 should saturate at 255.
+    auto* drv = led_strip_driver_instance();
+    drv->set_brightness_percent(100);
+    drv->set_overdrive_allowed(true);    // USB mode
+    drv->set_gain(255);                  // ~199 %
+
+    drv->send_wash(0, make_wash(100, 0, 0));
+    s_now_ms += 50;
+    drv->loop_tick();
+    const uint8_t r_under = s_strip.pixels[0].r;
+    TEST_ASSERT_TRUE_MESSAGE(r_under >= 196 && r_under <= 202,
+        "overdrive gain 255 on baseline 100 should land near 199");
+
+    drv->send_wash(0, make_wash(200, 0, 0));
+    s_now_ms += 50;
+    drv->loop_tick();
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(255, s_strip.pixels[0].r,
+        "overdrive saturating at 255, not wrapping");
+}
+
+static void test_gain_composes_multiplicatively_with_brightness(void) {
+    // Device brightness 50 % + gain 64 (50 %) = 25 % of baseline.
+    // Baseline 200 -> ~50.
+    auto* drv = led_strip_driver_instance();
+    drv->set_brightness_percent(50);
+    drv->set_gain(64);
+    drv->send_wash(0, make_wash(200, 0, 0));
+    s_now_ms += 50;
+    drv->loop_tick();
+    const uint8_t r = s_strip.pixels[0].r;
+    TEST_ASSERT_TRUE_MESSAGE(r >= 48 && r <= 52,
+        "brightness 50 % × gain 50 % should render ~25 % of baseline (~50)");
+}
+
+// =============================================================================
 // Runner
 // =============================================================================
 
@@ -682,5 +803,12 @@ int main(int, char**) {
     RUN_TEST(test_led_mode_repeat_pattern_tiles_across_strip);
     RUN_TEST(test_led_mode_repeat_pattern_zero_mask_lights_nothing);
     RUN_TEST(test_led_mode_zero_keeps_v3_chance_semantics);
+    // DMX gain bridge (Epic B2)
+    RUN_TEST(test_gain_unity_renders_baseline_exactly);
+    RUN_TEST(test_gain_half_halves_every_channel);
+    RUN_TEST(test_gain_zero_forces_black);
+    RUN_TEST(test_gain_overdrive_without_usb_clamps_at_unity);
+    RUN_TEST(test_gain_overdrive_with_usb_saturates_channels);
+    RUN_TEST(test_gain_composes_multiplicatively_with_brightness);
     return UNITY_END();
 }
