@@ -52,51 +52,75 @@ public:
 
     // B7: per-group block layout. The DMX universe is sliced into
     // seven uniform 40-channel blocks (broadcast + 6 groups). Each
-    // block has its own mapper instance with its own change-detection
-    // state; only blocks whose channels move emit. 23 active channels
-    // per block (the rest reserved for future expansion); 280
-    // addresses consumed of the 512-channel universe (232 spare).
+    // DMX gain bridge layout (Epic DMX gain bridge). 8 groups × 45 ch
+    // = 360 ch used of the 512-channel universe. Addresses 361-508 are
+    // reserved for future FX expansion; 509-510 are the global block
+    // (grand master + blackout) owned here, not by any mapper. Per-
+    // block layout is in dmx_channel_mapper.h.
     //
-    //   Addresses 1-40    -> broadcast (target_group=0)
-    //   Addresses 41-80   -> group 1
-    //   Addresses 81-120  -> group 2
-    //   Addresses 121-160 -> group 3
-    //   Addresses 161-200 -> group 4
-    //   Addresses 201-240 -> group 5
-    //   Addresses 241-280 -> group 6
-    static constexpr size_t kBlockCount = 7;
+    //   Addresses 1-45     -> group 1
+    //   Addresses 46-90    -> group 2
+    //   Addresses 91-135   -> group 3
+    //   Addresses 136-180  -> group 4
+    //   Addresses 181-225  -> group 5
+    //   Addresses 226-270  -> group 6
+    //   Addresses 271-315  -> group 7
+    //   Addresses 316-360  -> group 8
+    //   Addresses 509-510  -> global: grand master, blackout
+    static constexpr size_t kBlockCount = 8;
 
     // Base offset of each block in the parser's 0-indexed channel
-    // buffer (universe[0] = DMX channel 1). Block N at offset N*40.
+    // buffer (universe[0] = DMX channel 1). 45 ch per block.
     static constexpr uint16_t kBlockBase[kBlockCount] = {
-        0,    // broadcast: addresses 1..40
-        40,   // group 1: addresses 41..80
-        80,   // group 2
-        120,  // group 3
-        160,  // group 4
-        200,  // group 5
-        240,  // group 6 - last DMX channel is 280
+        0,     // group 1: addresses 1..45
+        45,    // group 2
+        90,    // group 3
+        135,   // group 4
+        180,   // group 5
+        225,   // group 6
+        270,   // group 7
+        315,   // group 8 - last DMX channel is 360
     };
 
-    // Per-block channel count. Uniform 40 channels per block - no
-    // off-by-one between broadcast and groups, which simplifies both
-    // the QLC+ fixture file (single mode) and the operator mental
-    // model.
     static constexpr uint16_t kBlockSize[kBlockCount] = {
-        40, 40, 40, 40, 40, 40, 40,
+        45, 45, 45, 45, 45, 45, 45, 45,
     };
+
+    // Global block (grand master + blackout). 1-indexed DMX addresses
+    // 509 (grand master) and 510 (blackout) → 0-indexed universe bytes
+    // kGrandMasterOffset and kBlackoutOffset.
+    static constexpr uint16_t kGrandMasterOffset = 508;  // DMX ch 509
+    static constexpr uint16_t kBlackoutOffset    = 509;  // DMX ch 510
+    static constexpr uint8_t  kBlackoutThreshold = 128;  // >= this = blackout on
 
 private:
-    // One mapper per addressable block. Construction order matches
-    // kBlockBase / kBlockSize; each mapper is initialised with its
-    // target_group at construction.
-    dal::DmxChannelMapper mapper_broadcast_;
+    // One mapper per addressable group. Construction order matches
+    // kBlockBase; each mapper is initialised with its target_group.
     dal::DmxChannelMapper mapper_g1_;
     dal::DmxChannelMapper mapper_g2_;
     dal::DmxChannelMapper mapper_g3_;
     dal::DmxChannelMapper mapper_g4_;
     dal::DmxChannelMapper mapper_g5_;
     dal::DmxChannelMapper mapper_g6_;
+    dal::DmxChannelMapper mapper_g7_;
+    dal::DmxChannelMapper mapper_g8_;
+
+    // Global-block change detection. Tracked here (not in a mapper)
+    // because grand master and blackout apply across all groups.
+    bool    global_seeded_      = false;
+    uint8_t last_grand_master_  = 0;
+    bool    last_blackout_on_   = false;
+    uint32_t last_global_emit_ms_ = 0;
+    static constexpr uint32_t kMinGlobalEmitGapMs = 50;
+
+    // Process the global block. On grand-master or blackout change,
+    // broadcasts a LIGHT_GAIN to target "00:00" (all classes, all
+    // groups) with the effective fleet gain. Blackout dominates grand
+    // master (gain = 0 when blackout on). This is a cheap short-circuit
+    // path: a per-group gain the LD then sets will override it when it
+    // arrives, exactly as a DMX desk works.
+    void run_global_block(const uint8_t* universe_buf, uint16_t copied,
+                          uint32_t now);
 
     // Indexed access for iteration in loop_tick().
     dal::DmxChannelMapper* mapper_at(size_t i);
@@ -121,9 +145,9 @@ private:
         static_cast<DmxBridgeMode*>(user)->on_parsed_frame(parser);
     }
 
-    // Buffer reused across ticks. 280 bytes covers all 7 blocks
-    // (last block ends at channel 280). Static-sized to avoid heap.
-    static constexpr uint16_t kUniverseBufferSize = 280;
+    // Buffer reused across ticks. Full 512 bytes so the global block
+    // at 509-510 is reachable alongside the 8 group blocks at 1-360.
+    static constexpr uint16_t kUniverseBufferSize = 512;
 
     // Target the bridge LIGHT_WASH_END's at on mode exit so the wash
     // is cleared on EVERY group, not just broadcast. "00:00" reaches

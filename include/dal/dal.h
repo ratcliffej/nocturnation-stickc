@@ -466,6 +466,16 @@ public:
     static bool render_wash_end  (const char* target, uint8_t release_time);
     static bool render_wash_pulse(const char* target, const RgbPulseEvent& ev);
 
+    // -------------------------------------------------------------------------
+    // DMX gain bridge: per-group live multiplier applied to the Lume's
+    // active wash baseline. 128 = unity; 0 = black; > 128 = overdrive
+    // (Lume-side USB-detect gate honours or clamps). The target string
+    // uses the same "<class>:<group>" hex shape as render_wash. target
+    // "00:00" (all classes, all groups) is a fleet-wide grand master
+    // or blackout broadcast.
+    // -------------------------------------------------------------------------
+    static bool render_gain(const char* target, uint8_t gain);
+
     // Periodic re-broadcast of every currently-active wash. Called from
     // DirectorMode::loop_tick; the implementation enforces a ~10 s cadence
     // per target so the call is cheap from a 20 Hz loop. Gated by binding

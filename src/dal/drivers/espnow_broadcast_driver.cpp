@@ -180,6 +180,27 @@ bool EspNowBroadcastDriver::send_wash_pulse(uint8_t target_class,
     return true;
 }
 
+bool EspNowBroadcastDriver::send_gain(uint8_t target_class,
+                                       uint8_t target_group,
+                                       uint8_t gain) {
+    if (!active_) return false;
+    if (!airtime_cap_ready()) return false;
+    using namespace transport::espnow;
+    Header h{};
+    h.source_id       = source_id_;
+    h.sequence_number = next_seq();
+    h.hop_count       = 0;
+    LightGainPayload p{};
+    p.target_class = target_class;
+    p.target_group = target_group;
+    p.gain         = gain;
+    uint8_t buf[kHeaderSize + kLightGainPayloadLen];
+    const size_t n = encode_light_gain(buf, sizeof(buf), h, p);
+    if (n == 0) return false;
+    send_frame_bytes(buf, n, "GAIN");
+    return true;
+}
+
 // -----------------------------------------------------------------------------
 // Driver-specific lifecycle / protocol entry points
 // -----------------------------------------------------------------------------

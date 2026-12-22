@@ -101,6 +101,13 @@ public:
     bool send_wash_pulse(uint8_t target_class, uint8_t target_group,
                          const RgbPulseEvent& ev);
 
+    // LIGHT_GAIN: per-group live multiplier for the DMX gain bridge.
+    // Lume-side applies gain/128 to its active wash baseline, with
+    // overdrive (> 128) gated by USB-detect. See protocol manual
+    // §3.3.9 for the frame layout.
+    bool send_gain      (uint8_t target_class, uint8_t target_group,
+                         uint8_t gain);
+
     // Driver-specific lifecycle / protocol entry points (not part of the
     // generic Driver contract).
     bool start_broadcast(uint8_t channel);
